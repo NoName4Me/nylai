@@ -23,6 +23,7 @@ final class LauncherModel {
     @ObservationIgnored private var indexTask: Task<Void, Never>?
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var active = false
+    @ObservationIgnored private var rankingFields: [String: LauncherRank.PreparedFields] = [:]
 
     init(preferences: LauncherPreferences, sources: LauncherSources) {
         self.preferences = preferences
@@ -107,6 +108,7 @@ final class LauncherModel {
     func clear() {
         stopSearch()
         results = []; fileResults = []; selectedID = nil
+        rankingFields.removeAll()
         sources.release()
     }
 
@@ -147,12 +149,29 @@ final class LauncherModel {
             entries = entries.filter { [.applications, .commands, .links].contains($0.scope) || config.favorites.contains($0.id) }
         }
         var seen = Set<String>()
+        let foldedQuery = LauncherRank.folded(q.text)
+        if rankingFields.count > 2_048 { rankingFields.removeAll(keepingCapacity: true) }
+        let favorites = Set(config.favorites)
         let ranked: [(LauncherResult, Int)] = entries.compactMap { entry in
             guard seen.insert(entry.id).inserted else { return nil }
-            guard let score = LauncherRank.score(query: q.text, title: entry.title,
-                    keywords: entry.keywords, subtitle: entry.subtitle, alias: config.aliases[entry.id]) else { return nil }
+            let score: Int
+            if foldedQuery.isEmpty {
+                score = 0
+            } else {
+                let fields = LauncherRank.Fields(title: entry.title, keywords: entry.keywords,
+                                                 subtitle: entry.subtitle, alias: config.aliases[entry.id])
+                let prepared: LauncherRank.PreparedFields
+                if let cached = rankingFields[entry.id], cached.original == fields {
+                    prepared = cached
+                } else {
+                    prepared = LauncherRank.PreparedFields(fields)
+                    rankingFields[entry.id] = prepared
+                }
+                guard let match = LauncherRank.score(foldedQuery: foldedQuery, fields: prepared) else { return nil }
+                score = match
+            }
             let usage = min(config.usage[entry.id, default: 0], 70)
-            let favorite = config.favorites.contains(entry.id) ? 120 : 0
+            let favorite = favorites.contains(entry.id) ? 120 : 0
             return (entry, score + entry.priority + usage + favorite)
         }
         let limit = q.scope == .all ? 35 : 120

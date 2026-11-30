@@ -16,21 +16,23 @@ final class WindowSwitcherTests: XCTestCase {
             application(id: 2, name: "Mail", windows: []),
         ]
         model.selectedWindowID = 1
-        let host = NSHostingView(rootView: WindowSwitcherPanelView(
-            model: model, hoveredApplicationID: 2, hoveredWindowID: 2
-        )
-            .environment(\.colorScheme, .light))
-        host.frame = CGRect(x: 0, y: 0, width: 1280, height: 740)
-        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        window.contentView = host
-        host.layoutSubtreeIfNeeded()
-        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
-        let attachment = XCTAttachment(image: NSImage(cgImage: try XCTUnwrap(bitmap.cgImage), size: host.bounds.size))
-        attachment.name = "Eight Window Previews"
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        window.orderOut(nil)
+        for scheme in [ColorScheme.light, .dark] {
+            let host = NSHostingView(rootView: WindowSwitcherPanelView(
+                model: model, hoveredApplicationID: 2, hoveredWindowID: 2
+            ).environment(\.colorScheme, scheme))
+            host.frame = CGRect(x: 0, y: 0, width: 1280, height: 740)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let attachment = XCTAttachment(image: NSImage(cgImage: try XCTUnwrap(bitmap.cgImage), size: host.bounds.size))
+            attachment.name = "Window Previews - \(scheme)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            window.orderOut(nil)
+        }
     }
 
     func testUpToEightPreviewsFitWithoutVerticalOverflow() {

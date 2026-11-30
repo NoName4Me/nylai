@@ -58,7 +58,8 @@ final class ScreenshotHistoryStoreTests: XCTestCase {
 
     func testCorruptIndexIsReportedAndPreserved() throws {
         let indexURL = directory.appendingPathComponent("index.json")
-        try Data("not-json".utf8).write(to: indexURL)
+        let damaged = Data("not-json".utf8)
+        try damaged.write(to: indexURL)
 
         let store = ScreenshotHistoryStore(directory: directory)
 
@@ -66,6 +67,22 @@ final class ScreenshotHistoryStoreTests: XCTestCase {
         XCTAssertNotNil(store.loadError)
         let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
         XCTAssertTrue(files.contains { $0.hasPrefix("index.corrupt-") })
+        XCTAssertThrowsError(try store.add(try makeImage(width: 20, height: 20)))
+        XCTAssertThrowsError(try store.clear())
+        let record = ScreenshotHistoryRecord(id: UUID(), imageFileName: "old.png",
+            thumbnailFileName: "old-thumb.png", createdAt: Date(), width: 20, height: 20)
+        let oldImage = directory.appendingPathComponent(record.imageFileName)
+        try Data("old image".utf8).write(to: oldImage)
+        XCTAssertThrowsError(try store.delete(record))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldImage.path))
+        XCTAssertEqual(try Data(contentsOf: indexURL), damaged)
+
+        let repaired = TestScreenshotHistoryIndex(version: 1, records: [record])
+        try JSONEncoder().encode(repaired).write(to: indexURL)
+        store.reload()
+        XCTAssertNil(store.loadError)
+        XCTAssertNotNil(try store.add(try makeImage(width: 20, height: 20)))
+        XCTAssertEqual(store.records.last, record)
     }
 
     func testImageWriteFailureLeavesNoRecordOrPartialFiles() throws {
@@ -93,6 +110,43 @@ final class ScreenshotHistoryStoreTests: XCTestCase {
         XCTAssertEqual(store.records, [existing])
         let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
         XCTAssertEqual(remaining.count, 3)
+    }
+
+    func testDeletionPurgesLegacyOCRCacheAndIgnoresLateRecognition() throws {
+        let url = directory.appendingPathComponent("Launcher/screenshot-ocr.json")
+        let initial = ScreenshotHistoryStore(directory: directory, ocrCacheURL: url)
+        let first = try XCTUnwrap(try initial.add(try makeImage(width: 30, height: 20)))
+        let second = try XCTUnwrap(try initial.add(try makeImage(width: 40, height: 30)))
+        try initial.cacheRecognizedText("first text", for: first.id)
+        try initial.cacheRecognizedText("second text", for: second.id)
+        let store = ScreenshotHistoryStore(directory: directory, ocrCacheURL: url)
+        XCTAssertEqual(store.recognizedText(for: first.id), "first text")
+
+        try store.delete(first)
+        try store.cacheRecognizedText("late text", for: first.id)
+        let remaining = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: url))
+        XCTAssertEqual(remaining, [second.id.uuidString: "second text"])
+        try store.clear()
+        XCTAssertTrue(try JSONDecoder().decode([String: String].self, from: Data(contentsOf: url)).isEmpty)
+    }
+
+    func testLauncherScreenshotSearchRespectsAvailabilityAndDefersThumbnails() throws {
+        let store = ScreenshotHistoryStore(directory: directory)
+        let record = try XCTUnwrap(try store.add(try makeImage(width: 30, height: 20)))
+        try store.cacheRecognizedText("find me", for: record.id)
+        var available = false
+        let sources = LauncherSources(preferences: LauncherPreferences(directory: directory),
+            isEnabled: { _ in true }, isActionAvailable: { _ in true }, perform: { _ in },
+            clipboard: { nil }, board: { nil }, screenshots: store,
+            screenshotHistoryAvailable: { available }, pinImage: { _ in })
+        let query = LauncherQuery("", scope: .screenshots)
+        XCTAssertTrue(sources.local(query).isEmpty)
+        available = true
+        let result = try XCTUnwrap(sources.local(query).first)
+        XCTAssertEqual(result.title, "find me")
+        let thumbnailURL = directory.appendingPathComponent(record.thumbnailFileName)
+        try FileManager.default.removeItem(at: thumbnailURL)
+        XCTAssertNil(result.loadPreview?())
     }
 
     func testDeleteAndClearRemoveOnlyManagedFiles() throws {

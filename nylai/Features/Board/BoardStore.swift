@@ -196,6 +196,7 @@ final class BoardStore {
                         library.boards[b].items[i].color = .yellow
                     }
                 }
+                collectOrphanedImageFiles()
             } catch {
                 loadError = error.localizedDescription
             }
@@ -220,12 +221,17 @@ final class BoardStore {
         guard next != library else { return true }
         do {
             try persist(next)
+            var discarded: [BoardLibrary] = []
             if undoable {
                 undoStack.append(library)
-                if undoStack.count > 50 { undoStack.removeFirst() }
+                if undoStack.count > 50 { discarded.append(undoStack.removeFirst()) }
+                discarded.append(contentsOf: redoStack)
                 redoStack.removeAll()
+            } else {
+                discarded.append(library)
             }
             library = next
+            if !discarded.isEmpty { collectImageFiles(referencedAssets(in: discarded)) }
             return true
         } catch {
             self.error = error.localizedDescription
@@ -302,9 +308,48 @@ final class BoardStore {
         cache.removeAllObjects()
     }
 
+    private var imageDirectory: URL { directory.appendingPathComponent("Images", isDirectory: true) }
+
     private func assetURL(_ id: UUID) -> URL {
-        directory.appendingPathComponent("Images", isDirectory: true)
-            .appendingPathComponent(id.uuidString + ".png")
+        imageDirectory.appendingPathComponent(id.uuidString + ".png")
+    }
+
+    private func referencedAssets(in snapshots: [BoardLibrary]) -> Set<UUID> {
+        var ids = Set<UUID>()
+        for snapshot in snapshots {
+            for board in snapshot.boards {
+                ids.formUnion(board.items.lazy.compactMap(\.asset))
+            }
+        }
+        return ids
+    }
+
+    private func collectOrphanedImageFiles() {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: imageDirectory, includingPropertiesForKeys: nil
+        ) else { return }
+        let candidates = files.compactMap { file -> UUID? in
+            let stem = file.deletingPathExtension().lastPathComponent
+            guard file.pathExtension == "png", let id = UUID(uuidString: stem), stem == id.uuidString else { return nil }
+            return id
+        }
+        collectImageFiles(Set(candidates))
+    }
+
+    private func collectImageFiles(_ candidates: Set<UUID>) {
+        guard !candidates.isEmpty,
+              let folder = try? imageDirectory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              folder.isDirectory == true, folder.isSymbolicLink != true else { return }
+        let absentFromBoard = candidates.subtracting(referencedAssets(in: [library]))
+        guard !absentFromBoard.isEmpty else { return }
+        let recoverable = referencedAssets(in: undoStack + redoStack)
+        for id in absentFromBoard.subtracting(recoverable) {
+            let url = assetURL(id)
+            guard let file = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  file.isRegularFile == true, file.isSymbolicLink != true else { continue }
+            cache.removeObject(forKey: id as NSUUID)
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func image(_ id: UUID) -> NSImage? {

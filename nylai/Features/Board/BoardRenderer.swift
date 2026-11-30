@@ -2,13 +2,19 @@ import AppKit
 
 @MainActor
 final class BoardNoteTextLayout {
+    private static let todoSourceLine = NSAttributedString.Key("BoardTodoSourceLine")
     private let area: CGRect
     private let text: NSTextStorage
     private let layout = NSLayoutManager()
     private let container: NSTextContainer
+    private let scale: CGFloat
 
-    init(item: BoardItem, frame: CGRect, scale: CGFloat) {
+    private let requestedOffset: CGFloat
+
+    init(item: BoardItem, frame: CGRect, scale: CGFloat, scrollOffset: CGFloat = 0) {
         area = BoardRenderer.noteBodyRect(frame, scale: scale)
+        self.scale = scale
+        requestedOffset = scrollOffset
         text = NSTextStorage(attributedString: BoardRenderer.noteText(item.text, scale: scale, darkInk: item.color != .clear))
         container = NSTextContainer(size: CGSize(width: area.width, height: .greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
@@ -16,8 +22,26 @@ final class BoardNoteTextLayout {
         layout.addTextContainer(container)
     }
 
+    private var contentHeight: CGFloat {
+        layout.ensureLayout(for: container)
+        return layout.usedRect(for: container).maxY
+    }
+
+    var maximumOffset: CGFloat { max(0, contentHeight - area.height) }
+    var scrollOffset: CGFloat { min(maximumOffset, max(0, requestedOffset)) }
+
+    var scrollThumb: (frame: CGRect, travel: CGFloat)? {
+        let maximum = maximumOffset
+        guard maximum > 0, area.height > 12 else { return nil }
+        let height = max(12, area.height * area.height / contentHeight)
+        let travel = area.height - height
+        let frame = CGRect(x: area.maxX + min(3, 3 * scale), y: area.minY + travel * scrollOffset / maximum,
+                           width: min(3, 6 * scale), height: height)
+        return (frame, travel)
+    }
+
     func insertionIndex(at point: CGPoint) -> Int {
-        let local = CGPoint(x: point.x - area.minX, y: point.y - area.minY)
+        let local = CGPoint(x: point.x - area.minX, y: point.y - area.minY + scrollOffset)
         var fraction: CGFloat = 0
         let index = layout.characterIndex(for: local, in: container, fractionOfDistanceBetweenInsertionPoints: &fraction)
         guard index < text.length else { return text.length }
@@ -25,24 +49,48 @@ final class BoardNoteTextLayout {
         return fraction >= 0.5 ? NSMaxRange(character) : character.location
     }
 
-    func draw(selection: NSRange?) {
+    func todoLine(at point: CGPoint) -> Int? {
+        guard area.contains(point), text.length > 0 else { return nil }
+        let local = CGPoint(x: point.x - area.minX, y: point.y - area.minY + scrollOffset)
+        let index = layout.characterIndex(for: local, in: container, fractionOfDistanceBetweenInsertionPoints: nil)
+        guard index < text.length,
+              let line = text.attribute(Self.todoSourceLine, at: index, effectiveRange: nil) as? Int else { return nil }
+        let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: index, length: 1), actualCharacterRange: nil)
+        return layout.boundingRect(forGlyphRange: glyphs, in: container).contains(local) ? line : nil
+    }
+
+    static func markTodo(_ text: NSMutableAttributedString, line: Int) {
+        text.addAttribute(todoSourceLine, value: line, range: NSRange(location: 0, length: 1))
+    }
+
+    func draw(selection: NSRange?, showsScrollIndicator: Bool) {
         if let selection, selection.length > 0, NSMaxRange(selection) <= text.length {
             layout.addTemporaryAttributes([
                 .backgroundColor: NSColor.selectedTextBackgroundColor,
                 .foregroundColor: NSColor.selectedTextColor
             ], forCharacterRange: selection)
         }
+        let offset = scrollOffset
+        NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: area).addClip()
-        let glyphs = layout.glyphRange(forBoundingRect: CGRect(origin: .zero, size: area.size), in: container)
-        layout.drawBackground(forGlyphRange: glyphs, at: area.origin)
-        layout.drawGlyphs(forGlyphRange: glyphs, at: area.origin)
+        let glyphs = layout.glyphRange(forBoundingRect: CGRect(origin: CGPoint(x: 0, y: offset), size: area.size), in: container)
+        let origin = CGPoint(x: area.minX, y: area.minY - offset)
+        layout.drawBackground(forGlyphRange: glyphs, at: origin)
+        layout.drawGlyphs(forGlyphRange: glyphs, at: origin)
+        NSGraphicsContext.restoreGraphicsState()
+        if showsScrollIndicator, let thumb = scrollThumb {
+            let ink = text.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor ?? .labelColor
+            ink.withAlphaComponent(0.4).setFill()
+            NSBezierPath(roundedRect: thumb.frame, xRadius: 1.5, yRadius: 1.5).fill()
+        }
     }
 }
 
 @MainActor
 enum BoardRenderer {
     static func draw(_ item: BoardItem, in frame: CGRect, scale: CGFloat, store: BoardStore,
-                     showsNoteControls: Bool = false, hidesNoteText: Bool = false, selectedNoteText: NSRange? = nil) {
+                     showsNoteControls: Bool = false, hidesNoteText: Bool = false, selectedNoteText: NSRange? = nil,
+                     noteScrollOffset: CGFloat = 0) {
         let context = NSGraphicsContext.current
         context?.saveGraphicsState()
         defer { context?.restoreGraphicsState() }
@@ -52,7 +100,7 @@ enum BoardRenderer {
         switch item.kind {
         case .note:
             drawNote(item, frame: frame, scale: scale, showsControls: showsNoteControls,
-                     hidesText: hidesNoteText, selection: selectedNoteText)
+                     hidesText: hidesNoteText, selection: selectedNoteText, scrollOffset: noteScrollOffset)
         case .image:
             if let asset = item.asset, let image = store.image(asset) {
                 image.draw(in: BoardGeometry.imageRect(frame, imageSize: image.size), from: CGRect(origin: .zero, size: image.size), operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
@@ -126,7 +174,8 @@ enum BoardRenderer {
                       height: max(1, frame.maxY - top - 10 * scale))
     }
 
-    private static func drawNote(_ item: BoardItem, frame: CGRect, scale: CGFloat, showsControls: Bool, hidesText: Bool, selection: NSRange?) {
+    private static func drawNote(_ item: BoardItem, frame: CGRect, scale: CGFloat, showsControls: Bool,
+                                 hidesText: Bool, selection: NSRange?, scrollOffset: CGFloat) {
         let colored = item.color != .clear
         if colored {
             let fold = item.isCollapsed ? 0 : min(13 * scale, frame.width / 5, frame.height / 5)
@@ -188,7 +237,8 @@ enum BoardRenderer {
             let area = CGRect(x: frame.minX + inset, y: frame.minY + 10 * scale, width: max(1, frame.width - 2 * inset), height: 20 * scale)
             (text as NSString).draw(in: area, withAttributes: [.font: NSFont.systemFont(ofSize: 13 * scale), .foregroundColor: ink, .paragraphStyle: paragraph])
         } else {
-            BoardNoteTextLayout(item: item, frame: frame, scale: scale).draw(selection: selection)
+            BoardNoteTextLayout(item: item, frame: frame, scale: scale, scrollOffset: scrollOffset)
+                .draw(selection: selection, showsScrollIndicator: showsControls)
         }
     }
 
@@ -201,6 +251,7 @@ enum BoardRenderer {
             var line = raw
             var font = NSFont.systemFont(ofSize: 14 * scale)
             var strike = false
+            var todo = false
             if line.hasPrefix("```") {
                 code.toggle()
                 continue
@@ -215,10 +266,12 @@ enum BoardRenderer {
                 line = String(line.drop(while: { $0 == "#" || $0 == " " }))
             } else if line.hasPrefix("- [ ] ") {
                 line = "☐ " + line.dropFirst(6)
+                todo = true
             } else if line.lowercased().hasPrefix("- [x] ") {
                 line = "☑ " + line.dropFirst(6)
                 strike = true
-            } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                todo = true
+            } else if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("+ ") {
                 line = "• " + line.dropFirst(2)
             } else if line.hasPrefix("> ") {
                 line = "│ " + line.dropFirst(2)
@@ -248,28 +301,11 @@ enum BoardRenderer {
                     }
                 }
             }
+            if todo { BoardNoteTextLayout.markTodo(formatted, line: index) }
             result.append(formatted)
             if index < lines.count - 1 { result.append(NSAttributedString(string: "\n", attributes: attributes)) }
         }
         return result
-    }
-
-    static func todoLine(in item: BoardItem, at point: CGPoint) -> Int? {
-        guard item.kind == .note, !item.locked, !item.isCollapsed else { return nil }
-        let area = noteBodyRect(item.frame)
-        guard area.contains(point), point.x <= area.minX + 14 else { return nil }
-        let lines = item.text.components(separatedBy: "\n")
-        var y = area.minY
-        var code = false
-        for (index, line) in lines.enumerated() {
-            if line.hasPrefix("```") { code.toggle(); continue }
-            let text = noteText(line.isEmpty ? " " : line, scale: 1, darkInk: true)
-            let height = max(17, ceil(text.boundingRect(with: CGSize(width: area.width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading]).height)) + 3
-            if !code, point.y >= y, point.y < y + height,
-               line.hasPrefix("- [ ] ") || line.lowercased().hasPrefix("- [x] ") { return index }
-            y += height
-        }
-        return nil
     }
 
     static func export(_ items: [BoardItem], store: BoardStore) -> NSImage? {

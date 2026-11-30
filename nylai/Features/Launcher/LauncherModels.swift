@@ -111,8 +111,10 @@ final class LauncherPreferences {
     var error: String?
     let directory: URL
 
-    init(directory: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("nylai/Launcher", isDirectory: true)) {
+    static let defaultDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("nylai/Launcher", isDirectory: true)
+
+    init(directory: URL = LauncherPreferences.defaultDirectory) {
         self.directory = directory
         let url = directory.appendingPathComponent("settings.json")
         if FileManager.default.fileExists(atPath: url.path) {
@@ -163,7 +165,7 @@ struct LauncherResult: Identifiable {
     var keywords = ""
     var symbol: String? = nil
     var icon: NSImage? = nil
-    var preview: NSImage? = nil
+    var loadPreview: (@MainActor () -> NSImage?)? = nil
     var priority: Int = 0
     var actions: [LauncherAction]
 }
@@ -193,16 +195,45 @@ enum LauncherRank {
         return (words.joined(), words.compactMap { $0.first }.map { String($0) }.joined())
     }
 
+    struct Fields: Equatable {
+        let title: String
+        let keywords: String
+        let subtitle: String
+        let alias: String?
+    }
+
+    struct PreparedFields {
+        let original: Fields
+        let name: String
+        let aliases: [Substring]
+        let keywords: String
+        let subtitle: String
+        let roman: (full: String, initials: String)
+
+        init(_ fields: Fields) {
+            original = fields
+            name = folded(fields.title)
+            aliases = folded(fields.alias ?? "").split(whereSeparator: \.isWhitespace)
+            keywords = folded(fields.keywords)
+            subtitle = folded(fields.subtitle)
+            roman = romanized(fields.title)
+        }
+    }
+
     static func score(query: String, title: String, keywords: String, subtitle: String, alias: String? = nil) -> Int? {
-        let q = folded(query)
+        score(foldedQuery: folded(query),
+              fields: PreparedFields(Fields(title: title, keywords: keywords, subtitle: subtitle, alias: alias)))
+    }
+
+    static func score(foldedQuery q: String, fields: PreparedFields) -> Int? {
         guard !q.isEmpty else { return 0 }
-        let name = folded(title), aliases = folded(alias ?? "")
-        let key = folded(keywords), secondary = folded(subtitle)
-        if name == q || aliases.split(whereSeparator: \.isWhitespace).contains(where: { $0 == q }) { return 1000 }
+        let name = fields.name, aliases = fields.aliases
+        let key = fields.keywords, secondary = fields.subtitle
+        if name == q || aliases.contains(where: { $0 == q }) { return 1000 }
         if name.hasPrefix(q) { return 800 - min(80, name.count - q.count) }
-        if aliases.split(whereSeparator: \.isWhitespace).contains(where: { $0.hasPrefix(q) }) { return 760 }
+        if aliases.contains(where: { $0.hasPrefix(q) }) { return 760 }
         if name.contains(q) { return 650 }
-        let roman = romanized(title)
+        let roman = fields.roman
         let compact = q.filter { $0.isLetter || $0.isNumber }
         if !compact.isEmpty {
             if roman.full == compact || roman.initials == compact { return 790 }

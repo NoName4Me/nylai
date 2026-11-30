@@ -629,6 +629,12 @@
 "删除画布" = "Delete Board";
 "搜索当前画布" = "Search this board";
 "置顶画布" = "Float Board";
+"取消置顶画布" = "Unpin Board";
+"滚动便签" = "Scroll Note";
+"在便签正文上滚动" = "Scroll over the note body";
+"续写列表" = "Continue List";
+"编辑时在列表项末尾按回车" = "Press Return at the end of a list item while editing";
+"点击画布右上角的图钉" = "Click the pin in the board’s top-right corner";
 "导出 PNG" = "Export PNG";
 "置顶便签" = "Float Note";
 "锁定 / 解锁" = "Lock / Unlock";

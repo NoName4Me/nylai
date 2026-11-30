@@ -6,7 +6,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
     private let pinnedImageManager = PinnedImageManager()
     private let longScreenshotPinnedImageManager = PinnedImageManager()
-    private let screenshotHistoryStore = ScreenshotHistoryStore()
+    private let screenshotHistoryStore = ScreenshotHistoryStore(
+        ocrCacheURL: LauncherPreferences.defaultDirectory.appendingPathComponent("screenshot-ocr.json")
+    )
     private var clipboardHistoryStore: ClipboardHistoryStore?
     private var clipboardLoadError: String?
     private var clipboardLoadAttempted = false
@@ -335,6 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return self.ensureBoardController()
             },
             screenshots: screenshotHistoryStore,
+            screenshotHistoryAvailable: { [weak self] in self?.preferences.screenshotHistoryAvailable ?? false },
             pinImage: { [weak self] image in self?.pinnedImageManager.pin(image) }
         )
         let controller = LauncherWindowController(preferences: config, sources: sources)
@@ -631,7 +634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clipboardLoadAttempted = true
         do {
             let store = try ClipboardHistoryStore()
-            _ = try? store.loadGroups()
+            _ = try store.loadGroups()
             clipboardHistoryStore = store
             clipboardLoadError = nil
             return store

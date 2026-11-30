@@ -39,6 +39,7 @@ struct ScreenshotHistoryRecord: Codable, Equatable, Identifiable, Sendable {
 
 enum ScreenshotHistoryStoreError: LocalizedError, Equatable {
     case invalidImage
+    case indexUnavailable(String)
     case indexWriteFailed
     case imageWriteFailed
 
@@ -46,6 +47,8 @@ enum ScreenshotHistoryStoreError: LocalizedError, Equatable {
         switch self {
         case .invalidImage:
             L10n.shared.string("无法编码截图历史图片。")
+        case .indexUnavailable(let reason):
+            reason
         case .indexWriteFailed:
             L10n.shared.string("无法写入截图历史索引。")
         case .imageWriteFailed:
@@ -64,18 +67,31 @@ final class ScreenshotHistoryStore {
     let directory: URL
     private let fileManager: any ScreenshotHistoryFileManaging
     private let now: () -> Date
+    private let ocrCacheURL: URL?
+    @ObservationIgnored private var recognizedText: [String: String] = [:]
     private(set) var records: [ScreenshotHistoryRecord] = []
     private(set) var loadError: String?
 
     init(
         directory: URL = ScreenshotHistoryStore.defaultDirectory(),
+        ocrCacheURL: URL? = nil,
         fileManager: any ScreenshotHistoryFileManaging = FileManager.default,
         now: @escaping () -> Date = Date.init
     ) {
         self.directory = directory
         self.fileManager = fileManager
+        self.ocrCacheURL = ocrCacheURL
         self.now = now
         reload()
+        if let ocrCacheURL, let data = fileManager.contents(atPath: ocrCacheURL.path),
+           let cached = try? JSONDecoder().decode([String: String].self, from: data) {
+            recognizedText = cached
+            if loadError == nil {
+                let ids = Set(records.map { $0.id.uuidString })
+                let validText = cached.filter { ids.contains($0.key) }
+                if validText != cached { try? saveRecognizedText(validText) }
+            }
+        }
     }
 
     static func defaultDirectory() -> URL {
@@ -115,6 +131,7 @@ final class ScreenshotHistoryStore {
 
     @discardableResult
     func add(_ image: CGImage) throws -> ScreenshotHistoryRecord? {
+        try requireReadableIndex()
         try ensureDirectory()
         let id = UUID()
         let imageName = "\(id.uuidString).png"
@@ -151,6 +168,7 @@ final class ScreenshotHistoryStore {
         let kept = Array(records.prefix(keptCount))
         let evicted = Array(records.dropFirst(keptCount))
         do {
+            if !evicted.isEmpty { try purgeRecognizedText(for: evicted) }
             try writeIndex([record] + kept)
         } catch {
             try? fileManager.removeItem(at: imageURL)
@@ -175,19 +193,58 @@ final class ScreenshotHistoryStore {
     }
 
     func delete(_ record: ScreenshotHistoryRecord) throws {
+        try requireReadableIndex()
         let updated = records.filter { $0.id != record.id }
+        try purgeRecognizedText(for: [record])
         try writeIndex(updated)
         records = updated
         removeFiles(for: record)
     }
 
     func clear() throws {
+        try requireReadableIndex()
         let removed = records
+        if !recognizedText.isEmpty || ocrCacheURL.map({ fileManager.fileExists(atPath: $0.path) }) == true {
+            try saveRecognizedText([:])
+        }
         try writeIndex([])
         records = []
         for record in removed {
             removeFiles(for: record)
         }
+    }
+
+    private func requireReadableIndex() throws {
+        if let loadError { throw ScreenshotHistoryStoreError.indexUnavailable(loadError) }
+    }
+
+    func recognizedText(for id: UUID) -> String? {
+        recognizedText[id.uuidString]
+    }
+
+    func cacheRecognizedText(_ text: String, for id: UUID) throws {
+        guard records.contains(where: { $0.id == id }) else { return }
+        var updated = recognizedText
+        updated[id.uuidString] = text
+        try saveRecognizedText(updated)
+    }
+
+    private func purgeRecognizedText(for removed: [ScreenshotHistoryRecord]) throws {
+        let ids = Set(removed.map { $0.id.uuidString })
+        let updated = recognizedText.filter { !ids.contains($0.key) }
+        // Rewrite an unreadable cache as well so it cannot retain deleted text.
+        if recognizedText != updated || (recognizedText.isEmpty &&
+            ocrCacheURL.map({ fileManager.fileExists(atPath: $0.path) }) == true) {
+            try saveRecognizedText(updated)
+        }
+    }
+
+    private func saveRecognizedText(_ updated: [String: String]) throws {
+        if let ocrCacheURL {
+            try fileManager.createDirectory(at: ocrCacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fileManager.write(JSONEncoder().encode(updated), to: ocrCacheURL, options: .atomic)
+        }
+        recognizedText = updated
     }
 
     private func ensureDirectory() throws {

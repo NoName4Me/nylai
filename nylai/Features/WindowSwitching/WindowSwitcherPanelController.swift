@@ -135,6 +135,8 @@ final class WindowSwitcherPanelController {
 struct WindowSwitcherPanelView: View {
     @Bindable var model: WindowSwitcherPanelModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State var hoveredApplicationID: pid_t?
     @State var hoveredWindowID: CGWindowID?
 
@@ -149,9 +151,12 @@ struct WindowSwitcherPanelView: View {
         .padding(.horizontal, 36)
         .padding(.vertical, 24)
         .background {
-            Color(nsColor: colorScheme == .dark
-                  ? NSColor(calibratedWhite: 0.15, alpha: 1)
-                  : NSColor(calibratedWhite: 0.94, alpha: 1))
+            if reduceTransparency {
+                Color(nsColor: .windowBackgroundColor)
+            } else {
+                WindowSwitcherBackdrop()
+                    .overlay { Color(nsColor: .windowBackgroundColor).opacity(0.78) }
+            }
         }
         .clipShape(RoundedRectangle(cornerRadius: 20))
     }
@@ -178,7 +183,7 @@ struct WindowSwitcherPanelView: View {
                     guard model.applications.indices.contains(model.selectedApplicationIndex) else {
                         return
                     }
-                    withAnimation(.easeOut(duration: 0.12)) {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
                         proxy.scrollTo(
                             model.applications[model.selectedApplicationIndex].id,
                             anchor: .center
@@ -313,7 +318,7 @@ struct WindowSwitcherPanelView: View {
                     .scrollDisabled(application.windows.count <= 8)
                     .onChange(of: model.selectedWindowID) {
                         guard let id = model.selectedWindowID else { return }
-                        withAnimation(.easeOut(duration: 0.12)) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
                             proxy.scrollTo(id, anchor: .center)
                         }
                     }
@@ -346,25 +351,21 @@ struct WindowSwitcherPanelView: View {
                 model.selectWindow(window.id)
             } label: {
                 VStack(spacing: 4) {
-                    if let preview = model.previews[window.id] {
-                        let maxWidth = max(1, itemWidth - 16)
-                        let maxHeight = maxWidth / 1.6
-                        let ratio = CGFloat(preview.width) / CGFloat(max(1, preview.height))
-                        let width = min(maxWidth, maxHeight * ratio)
-                        let height = width / max(0.01, ratio)
-                        Image(decorative: preview, scale: 1)
-                            .resizable()
-                            .frame(width: width, height: height)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                    } else {
-                        ZStack {
-                            if model.loadingWindowIDs.contains(window.id) {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "macwindow").font(.system(size: 28)).foregroundStyle(.tertiary)
-                            }
-                        }.frame(width: max(1, itemWidth - 16), height: max(1, (itemWidth - 16) / 1.6))
+                    let previewWidth = max(1, itemWidth - 16)
+                    Group {
+                        if let preview = model.previews[window.id] {
+                            Image(decorative: preview, scale: 1)
+                                .resizable()
+                                .scaledToFit()
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        } else if model.loadingWindowIDs.contains(window.id) {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "macwindow").font(.system(size: 28)).foregroundStyle(.secondary)
+                        }
                     }
+                    .frame(width: previewWidth, height: max(1, previewWidth / 1.6))
+                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 6))
                     Text(window.title.flatMap { $0.isEmpty ? nil : $0 } ?? L10n.shared.string("未命名窗口"))
                         .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                         .lineLimit(2)
@@ -377,9 +378,9 @@ struct WindowSwitcherPanelView: View {
                 .padding(8)
                 .background(
                     isSelected
-                        ? Color(nsColor: colorScheme == .dark ? NSColor(calibratedWhite: 0.29, alpha: 1) : NSColor(calibratedWhite: 1, alpha: 1))
+                        ? NylaiPalette.accent.opacity(0.11)
                         : hoveredWindowID == window.id ? Color.primary.opacity(0.06) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 10)
+                    in: RoundedRectangle(cornerRadius: 14)
                 )
                 .overlay {
                     RoundedRectangle(cornerRadius: 14)
@@ -540,41 +541,12 @@ struct WindowPreviewGridLayout {
 
 private struct WindowSwitcherBackdrop: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
-#if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            let view = NSGlassEffectView()
-            view.style = .clear
-            view.cornerRadius = 20
-            return view
-        }
-#endif
-        return Self.makeHUDView()
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-#if compiler(>=6.2)
-        if #available(macOS 26.0, *),
-           let glassView = nsView as? NSGlassEffectView {
-            glassView.style = .clear
-            glassView.cornerRadius = 20
-            return
-        }
-#endif
-        if let visualEffectView = nsView as? NSVisualEffectView {
-            Self.configureHUDView(visualEffectView)
-        }
-    }
-
-    private static func makeHUDView() -> NSVisualEffectView {
         let view = NSVisualEffectView()
-        configureHUDView(view)
+        view.material = .windowBackground
+        view.blendingMode = .behindWindow
+        view.state = .active
         return view
     }
 
-    private static func configureHUDView(_ view: NSVisualEffectView) {
-        view.material = .hudWindow
-        view.blendingMode = .behindWindow
-        view.state = .active
-        view.isEmphasized = true
-    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }

@@ -30,6 +30,7 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
         case marquee(start: CGPoint, previous: Set<UUID>)
         case stroke(start: CGPoint, kind: BoardKind)
         case noteText(BoardNoteTextLayout)
+        case noteScroll(id: UUID, startY: CGFloat, offset: CGFloat, maximum: CGFloat, travel: CGFloat)
     }
     private struct NoteSelection {
         let itemID: UUID
@@ -51,6 +52,7 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
     private var editorID: UUID?
     private var menuPoint: CGPoint?
     private var noteSelection: NoteSelection?
+    private var noteScrollOffsets: [UUID: CGFloat] = [:]
     private var noteTrackingArea: NSTrackingArea?
 
     override var isFlipped: Bool { true }
@@ -100,9 +102,9 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
         if !note.locked, BoardRenderer.noteHeaderRect(note.frame).contains(location),
            !BoardRenderer.noteColorRect(note.frame).contains(location), !BoardRenderer.noteCollapseRect(note.frame).contains(location) {
             NSCursor.openHand.set()
-        } else if !note.isCollapsed, BoardRenderer.noteBodyRect(note.frame).contains(location),
-                  BoardRenderer.todoLine(in: note, at: location) == nil {
-            NSCursor.iBeam.set()
+        } else if !note.isCollapsed, BoardRenderer.noteBodyRect(note.frame).contains(location) {
+            let onTodo = !note.locked && noteTextLayout(note).todoLine(at: point(event)) != nil
+            (onTodo ? NSCursor.arrow : NSCursor.iBeam).set()
         } else {
             NSCursor.arrow.set()
         }
@@ -112,6 +114,10 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
 
     func syncEditor() {
         let id = session.editingID
+        if !noteScrollOffsets.isEmpty {
+            let notes = Set(session.board.items.lazy.filter { $0.kind == .note }.map(\.id))
+            noteScrollOffsets = noteScrollOffsets.filter { notes.contains($0.key) }
+        }
         if let selection = noteSelection,
            id != nil || session.tool != .select || !session.selection.contains(selection.itemID) {
             noteSelection = nil
@@ -128,6 +134,8 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
         scroll.borderType = .noBorder
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.verticalScroller?.controlSize = .small
         scroll.autohidesScrollers = true
         let editor = BoardInlineTextView(frame: .zero)
         editor.isRichText = false
@@ -195,7 +203,8 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
             guard viewport.rect(shown.rotatedBounds, in: bounds.size).intersects(dirtyRect.insetBy(dx: -30, dy: -30)) else { continue }
             let textRange = noteSelection.flatMap { $0.itemID == item.id ? $0.range : nil }
             BoardRenderer.draw(shown, in: frame, scale: viewport.zoom, store: session.store,
-                               showsNoteControls: true, hidesNoteText: session.editingID == item.id, selectedNoteText: textRange)
+                               showsNoteControls: true, hidesNoteText: session.editingID == item.id,
+                               selectedNoteText: textRange, noteScrollOffset: (noteScrollOffsets[item.id] ?? 0) * viewport.zoom)
         }
         for item in preview where !items.contains(where: { $0.id == item.id }) {
             BoardRenderer.draw(item, in: viewport.rect(item.frame, in: bounds.size), scale: viewport.zoom, store: session.store)
@@ -360,13 +369,24 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
             }
         }
         if let item = hit(p) {
+            let body = BoardRenderer.noteBodyRect(displayFrame(item), scale: viewport.zoom)
+            if item.kind == .note, !item.isCollapsed, screen.x >= body.maxX, event.clickCount == 1 {
+                let layout = noteTextLayout(item)
+                if let thumb = layout.scrollThumb, thumb.frame.insetBy(dx: -3, dy: -2).contains(screen) {
+                    drag = .noteScroll(id: item.id, startY: screen.y, offset: layout.scrollOffset,
+                                       maximum: layout.maximumOffset, travel: thumb.travel)
+                    return
+                }
+            }
             if item.kind == .note, !item.locked, event.clickCount == 1, !event.modifierFlags.contains(.shift) {
                 if BoardRenderer.noteColorRect(item.frame).contains(p) { showNoteColors(item, event: event); return }
                 if BoardRenderer.noteCollapseRect(item.frame).contains(p) {
                     session.store.toggleNoteCollapse(boardID: session.board.id, itemID: item.id); return
                 }
             }
-            if event.clickCount == 1, !event.modifierFlags.contains(.shift), let line = BoardRenderer.todoLine(in: item, at: p) {
+            if item.kind == .note, !item.locked, !item.isCollapsed, event.clickCount == 1,
+               !event.modifierFlags.contains(.shift), BoardRenderer.noteBodyRect(item.frame).contains(p),
+               let line = noteTextLayout(item).todoLine(at: screen) {
                 session.store.toggleTodo(boardID: session.board.id, itemID: item.id, line: line)
                 return
             }
@@ -388,7 +408,7 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
             }
             if item.kind == .note, !BoardRenderer.noteHeaderRect(item.frame).contains(p) {
                 if !item.isCollapsed, !event.modifierFlags.contains(.shift), BoardRenderer.noteBodyRect(item.frame).contains(p) {
-                    let layout = BoardNoteTextLayout(item: item, frame: displayFrame(item), scale: viewport.zoom)
+                    let layout = noteTextLayout(item)
                     let index = layout.insertionIndex(at: screen)
                     noteSelection = NoteSelection(itemID: item.id, anchor: index, end: index)
                     drag = .noteText(layout)
@@ -494,6 +514,9 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
         switch drag {
         case .noteText(let layout):
             noteSelection?.end = layout.insertionIndex(at: screen)
+        case .noteScroll(let id, let startY, let offset, let maximum, let travel):
+            let updated = offset + (screen.y - startY) * maximum / travel
+            noteScrollOffsets[id] = min(maximum, max(0, updated)) / viewport.zoom
         case .pan(let start, var view):
             view.center.x -= (screen.x - start.x) / view.zoom
             view.center.y -= (screen.y - start.y) / view.zoom
@@ -592,7 +615,7 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
                 session.store.editBoard(session.board.id) { $0.items.append(contentsOf: items) }
             case .pan:
                 session.store.flush()
-            case .marquee, .noteText: break
+            case .marquee, .noteText, .noteScroll: break
             }
         }
         clearDrag()
@@ -627,11 +650,32 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
         if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
             view.magnify(exp(event.scrollingDeltaY * 0.012), at: point(event), in: bounds.size)
         } else {
+            let delta = event.scrollingDeltaY
+            if !spaceDown, abs(delta) > abs(event.scrollingDeltaX),
+               scrollNote(at: point(event), by: -(event.hasPreciseScrollingDeltas ? delta : delta * 12)) { return }
             view.center.x -= event.scrollingDeltaX / view.zoom
             view.center.y -= event.scrollingDeltaY / view.zoom
         }
         session.store.viewport(view, boardID: session.board.id)
         needsDisplay = true
+    }
+
+    private func noteTextLayout(_ item: BoardItem) -> BoardNoteTextLayout {
+        BoardNoteTextLayout(item: item, frame: displayFrame(item), scale: viewport.zoom,
+                            scrollOffset: (noteScrollOffsets[item.id] ?? 0) * viewport.zoom)
+    }
+
+    @discardableResult
+    func scrollNote(at point: CGPoint, by delta: CGFloat) -> Bool {
+        let location = world(point)
+        guard session.tool == .select, let item = hit(location), item.kind == .note, !item.isCollapsed,
+              session.editingID != item.id, BoardRenderer.noteBodyRect(item.frame).contains(location) else { return false }
+        let layout = noteTextLayout(item)
+        guard layout.maximumOffset > 0 else { return false }
+        let offset = min(layout.maximumOffset, max(0, layout.scrollOffset + delta))
+        noteScrollOffsets[item.id] = offset / viewport.zoom
+        needsDisplay = true
+        return true
     }
     override func magnify(with event: NSEvent) {
         var view = viewport
@@ -661,7 +705,9 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
         }
         switch event.keyCode {
         case 49: spaceDown = true
-        case 51, 117: session.delete()
+        case 51, 117:
+            guard noteSelection == nil || selectableNoteText() == nil else { return }
+            session.delete()
         case 53: noteSelection = nil; clearDrag(); session.selection = []; session.tool = .select
         case 123, 124, 125, 126:
             guard noteSelection == nil else { return }
@@ -712,9 +758,43 @@ final class BoardCanvasView: NSView, NSTextViewDelegate {
 }
 
 @MainActor
-private final class BoardInlineTextView: NSTextView {
+final class BoardInlineTextView: NSTextView {
     var onFinish: (() -> Void)?
     var onResign: (() -> Void)?
+
+    private static let listPrefix = try! NSRegularExpression(
+        pattern: #"^([ \t]*)(?:([-*+])([ \t]+\[[ xX]\])?|([0-9]{1,9})([.)]))(?:[ \t]+|$)"#
+    )
+
+    override func insertNewline(_ sender: Any?) {
+        let selection = selectedRange()
+        let source = string as NSString
+        let lineRange = source.paragraphRange(for: selection)
+        let line = source.substring(with: lineRange).trimmingCharacters(in: .newlines) as NSString
+        guard !hasMarkedText(), selection.length == 0,
+              selection.location == lineRange.location + line.length,
+              let match = Self.listPrefix.firstMatch(in: line as String, range: NSRange(location: 0, length: line.length)),
+              source.substring(to: lineRange.location).components(separatedBy: "\n")
+                .filter({ $0.hasPrefix("```") }).count.isMultiple(of: 2) else {
+            super.insertNewline(sender)
+            return
+        }
+        let indent = line.substring(with: match.range(at: 1))
+        let content = line.substring(from: NSMaxRange(match.range))
+        if content.trimmingCharacters(in: .whitespaces).isEmpty {
+            insertText(indent, replacementRange: NSRange(location: lineRange.location, length: line.length))
+            return
+        }
+        let prefix: String
+        if match.range(at: 4).location != NSNotFound,
+           let number = Int(line.substring(with: match.range(at: 4))) {
+            prefix = "\(number + 1)\(line.substring(with: match.range(at: 5)))"
+        } else {
+            let bullet = line.substring(with: match.range(at: 2))
+            prefix = match.range(at: 3).location == NSNotFound ? bullet : "\(bullet) [ ]"
+        }
+        insertText("\n\(indent)\(prefix) ", replacementRange: selection)
+    }
 
     override func keyDown(with event: NSEvent) {
         if !hasMarkedText(), event.keyCode == 53 || (event.keyCode == 36 && event.modifierFlags.contains(.command)) {

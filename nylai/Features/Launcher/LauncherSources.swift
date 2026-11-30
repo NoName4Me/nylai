@@ -11,12 +11,13 @@ final class LauncherSources {
     private let clipboard: () -> ClipboardHistoryStore?
     private let board: () -> BoardWindowController?
     private let screenshots: ScreenshotHistoryStore
+    private let screenshotHistoryAvailable: () -> Bool
     private let pinImage: (CGImage) -> Void
     var previousApplication: NSRunningApplication?
     var previousFocus: ClipboardFocusSnapshot?
     private var applicationResults: [LauncherResult] = []
     private var clipboardResults: [LauncherResult] = []
-    private var screenshotText: [String: String] = [:]
+    private var screenshotThumbnails: [UUID: NSImage] = [:]
     private var browserResults: [LauncherResult] = []
     private var windowResults: [LauncherResult] = []
     var onIndexChanged: (() -> Void)?
@@ -24,7 +25,8 @@ final class LauncherSources {
     init(preferences: LauncherPreferences, isEnabled: @escaping (NylaiModuleID) -> Bool,
          isActionAvailable: @escaping (ShortcutAction) -> Bool, perform: @escaping (ShortcutAction) -> Void,
          clipboard: @escaping () -> ClipboardHistoryStore?, board: @escaping () -> BoardWindowController?,
-         screenshots: ScreenshotHistoryStore, pinImage: @escaping (CGImage) -> Void) {
+         screenshots: ScreenshotHistoryStore, screenshotHistoryAvailable: @escaping () -> Bool,
+         pinImage: @escaping (CGImage) -> Void) {
         self.preferences = preferences
         self.isEnabled = isEnabled
         self.isActionAvailable = isActionAvailable
@@ -32,30 +34,38 @@ final class LauncherSources {
         self.clipboard = clipboard
         self.board = board
         self.screenshots = screenshots
+        self.screenshotHistoryAvailable = screenshotHistoryAvailable
         self.pinImage = pinImage
-        let url = preferences.directory.appendingPathComponent("screenshot-ocr.json")
-        if let data = try? Data(contentsOf: url), let value = try? JSONDecoder().decode([String: String].self, from: data) {
-            screenshotText = value
-        }
     }
+
+    private var canSearchScreenshots: Bool { isEnabled(.screenshot) && screenshotHistoryAvailable() }
 
     func prepare(target: NSRunningApplication?) {
         previousApplication = target
         previousFocus = ClipboardFocusedElementCapture.capture(processIdentifier: target?.processIdentifier)
         applicationResults = applications()
-        clipboardResults = isEnabled(.clipboard) ? clipboardEntries() : []
+        clipboardResults = []
         browserResults = []
         windowResults = []
-        if isEnabled(.screenshot) { screenshots.reload() }
+        screenshotThumbnails.removeAll()
+        if canSearchScreenshots { screenshots.reload() }
     }
 
     func release() {
         previousApplication = nil
         previousFocus = nil
+        screenshotThumbnails.removeAll()
         applicationResults = []; clipboardResults = []; browserResults = []; windowResults = []
     }
 
     func enrich() async {
+        async let clipboardIndex: Void = enrichClipboard()
+        await enrichOtherSources()
+        await clipboardIndex
+    }
+
+    private func enrichOtherSources() async {
+        guard !Task.isCancelled else { return }
         let bundles = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
         let config = preferences.configuration
         async let browsers = LauncherBrowser.records(config: config, runningBundles: bundles)
@@ -79,22 +89,16 @@ final class LauncherSources {
         guard !Task.isCancelled else { return }
         browserResults = records.map(browserEntry)
         onIndexChanged?()
-        guard isEnabled(.screenshot) else { return }
-        let valid = Set(screenshots.records.map { $0.id.uuidString })
-        screenshotText = screenshotText.filter { valid.contains($0.key) }
-        for record in screenshots.records where screenshotText[record.id.uuidString] == nil {
-            guard !Task.isCancelled, isEnabled(.screenshot) else { return }
+        guard canSearchScreenshots else { return }
+        for record in screenshots.records where screenshots.recognizedText(for: record.id) == nil {
+            guard !Task.isCancelled, canSearchScreenshots else { return }
             guard let image = screenshotImage(record) else { continue }
-            if let text = try? await ScreenshotTextRecognition.recognize(image, layout: .lines), !Task.isCancelled {
-                screenshotText[record.id.uuidString] = text
-            } else if !Task.isCancelled { screenshotText[record.id.uuidString] = "" }
+            let text = try? await ScreenshotTextRecognition.recognize(image, layout: .lines)
+            guard !Task.isCancelled, canSearchScreenshots else { return }
+            do { try screenshots.cacheRecognizedText(text ?? "", for: record.id) }
+            catch { preferences.error = error.localizedDescription; return }
             onIndexChanged?()
         }
-        guard !Task.isCancelled else { return }
-        do {
-            try FileManager.default.createDirectory(at: preferences.directory, withIntermediateDirectories: true)
-            try JSONEncoder().encode(screenshotText).write(to: preferences.directory.appendingPathComponent("screenshot-ocr.json"), options: .atomic)
-        } catch { preferences.error = error.localizedDescription }
     }
 
     func local(_ query: LauncherQuery) -> [LauncherResult] {
@@ -107,7 +111,7 @@ final class LauncherSources {
         if includes(.windows) { output += windowResults }
         if includes(.clipboard), isEnabled(.clipboard) { output += clipboardResults }
         if includes(.boards), isEnabled(.board) { output += boardEntries() }
-        if includes(.screenshots), isEnabled(.screenshot) { output += screenshotEntries() }
+        if includes(.screenshots), canSearchScreenshots { output += screenshotEntries() }
         output += browserResults.filter { includes($0.scope) }
         return output
     }
@@ -225,36 +229,56 @@ final class LauncherSources {
             ])
     }
 
-    private func clipboardEntries() -> [LauncherResult] {
-        guard let store = clipboard() else { return [] }
-        return store.allRecords.map { record in
-            let text = record.kind == .text ? store.text(for: record) ?? "" : ""
-            let title = record.kind == .image ? L10n.shared.string("图片") : String(text.prefix(140)).replacingOccurrences(of: "\n", with: " ")
-            var actions = [
-                action("copy", "复制", "doc.on.doc", restore: true) {
-                    guard let content = store.content(for: record) else { throw LauncherError.clipboardUnavailable }
-                    try SystemClipboardPasteboard().write(content, sourceBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.noname4me.nylai")
-                },
-                action("paste", "粘贴到原应用", "doc.on.clipboard") { [weak self] in
-                    guard let self, let target = self.previousApplication, let bundle = target.bundleIdentifier,
-                          let content = store.content(for: record) else { throw LauncherError.clipboardUnavailable }
-                    let pasteboard = SystemClipboardPasteboard()
-                    try pasteboard.write(content, sourceBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.noname4me.nylai")
-                    try await SystemClipboardDirectPaster().pasteAfterActivating(target: target, expectedBundleIdentifier: bundle,
-                        expectedChangeCount: pasteboard.changeCount, pasteboard: pasteboard, focusSnapshot: self.previousFocus).get()
+    private func enrichClipboard() async {
+        guard !Task.isCancelled, isEnabled(.clipboard), let store = clipboard() else { return }
+        let records = store.allRecords
+        let textFiles = records.compactMap { record in store.textFileURL(for: record).map { (record.id, $0) } }
+        let texts = await withTaskGroup(of: [UUID: String].self, returning: [UUID: String].self) { group in
+            group.addTask {
+                var texts: [UUID: String] = [:]
+                for (id, url) in textFiles {
+                    guard !Task.isCancelled else { break }
+                    if let text = ClipboardHistoryStore.readText(at: url) {
+                        texts[id] = String(text.prefix(32_768))
+                    }
                 }
-            ]
-            if isEnabled(.board) {
-                actions.append(action("board", "发送到画布", "note.text") { [weak self] in
-                    guard let content = store.content(for: record), let controller = self?.board() else { throw LauncherError.unavailable }
-                    controller.chooseDestination(for: [content])
-                })
+                return texts
             }
-            return LauncherResult(id: "clip:\(record.id)", scope: .clipboard, title: title,
-                subtitle: (record.sourceName ?? "") + " · " + record.copiedAt.formatted(date: .abbreviated, time: .shortened),
-                keywords: String(text.prefix(32_768)), symbol: record.kind == .image ? "photo" : "doc.on.clipboard",
-                priority: record.isPinned ? 10 : 0, actions: actions)
+            return await group.next() ?? [:]
         }
+        guard !Task.isCancelled, isEnabled(.clipboard) else { return }
+        let liveIDs = Set(store.index.records.map(\.id))
+        clipboardResults = records.lazy.filter { liveIDs.contains($0.id) }
+            .map { clipboardEntry($0, text: texts[$0.id] ?? "", store: store) }
+        onIndexChanged?()
+    }
+
+    private func clipboardEntry(_ record: ClipboardRecord, text: String, store: ClipboardHistoryStore) -> LauncherResult {
+        let title = record.kind == .image ? L10n.shared.string("图片") : String(text.prefix(140)).replacingOccurrences(of: "\n", with: " ")
+        var actions = [
+            action("copy", "复制", "doc.on.doc", restore: true) {
+                guard let content = store.content(for: record) else { throw LauncherError.clipboardUnavailable }
+                try SystemClipboardPasteboard().write(content, sourceBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.noname4me.nylai")
+            },
+            action("paste", "粘贴到原应用", "doc.on.clipboard") { [weak self] in
+                guard let self, let target = self.previousApplication, let bundle = target.bundleIdentifier,
+                      let content = store.content(for: record) else { throw LauncherError.clipboardUnavailable }
+                let pasteboard = SystemClipboardPasteboard()
+                try pasteboard.write(content, sourceBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.noname4me.nylai")
+                try await SystemClipboardDirectPaster().pasteAfterActivating(target: target, expectedBundleIdentifier: bundle,
+                    expectedChangeCount: pasteboard.changeCount, pasteboard: pasteboard, focusSnapshot: self.previousFocus).get()
+            }
+        ]
+        if isEnabled(.board) {
+            actions.append(action("board", "发送到画布", "note.text") { [weak self] in
+                guard let content = store.content(for: record), let controller = self?.board() else { throw LauncherError.unavailable }
+                controller.chooseDestination(for: [content])
+            })
+        }
+        return LauncherResult(id: "clip:\(record.id)", scope: .clipboard, title: title,
+            subtitle: (record.sourceName ?? "") + " · " + record.copiedAt.formatted(date: .abbreviated, time: .shortened),
+            keywords: text, symbol: record.kind == .image ? "photo" : "doc.on.clipboard",
+            priority: record.isPinned ? 10 : 0, actions: actions)
     }
 
     private func boardEntries() -> [LauncherResult] {
@@ -285,6 +309,7 @@ final class LauncherSources {
     }
 
     private func screenshotImage(_ record: ScreenshotHistoryRecord) -> CGImage? {
+        guard canSearchScreenshots, screenshots.records.contains(where: { $0.id == record.id }) else { return nil }
         guard let image = screenshots.image(for: record) else { return nil }
         var rect = CGRect(origin: .zero, size: image.size)
         return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
@@ -292,7 +317,7 @@ final class LauncherSources {
 
     private func screenshotEntries() -> [LauncherResult] {
         screenshots.records.map { record in
-            let text = screenshotText[record.id.uuidString] ?? ""
+            let text = screenshots.recognizedText(for: record.id) ?? ""
             var actions = [action("preview", "预览截图", "eye") { [weak self] in
                 guard let self, let image = self.screenshotImage(record) else { throw LauncherError.unavailable }
                 self.pinImage(image)
@@ -300,7 +325,14 @@ final class LauncherSources {
                 guard let image = self?.screenshotImage(record) else { throw LauncherError.unavailable }
                 try SystemClipboardPasteboard().write(.image(image), sourceBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.noname4me.nylai")
             }]
-            if !text.isEmpty { actions.append(copy(text, title: "复制识别文字")) }
+            if !text.isEmpty {
+                actions.append(action("copy-text", "复制识别文字", "doc.on.doc", restore: true) { [weak self] in
+                    guard let self, self.canSearchScreenshots,
+                          let currentText = self.screenshots.recognizedText(for: record.id),
+                          self.screenshots.records.contains(where: { $0.id == record.id }) else { throw LauncherError.unavailable }
+                    try SystemClipboardPasteboard().write(.text(currentText), sourceBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.noname4me.nylai")
+                })
+            }
             if isEnabled(.board) {
                 actions.append(action("board", "发送到画布", "note.text") { [weak self] in
                     guard let self, let image = self.screenshotImage(record), let controller = self.board() else { throw LauncherError.unavailable }
@@ -310,8 +342,16 @@ final class LauncherSources {
             return LauncherResult(id: "img:\(record.id)", scope: .screenshots,
                 title: text.isEmpty ? L10n.shared.string("截图") : String(text.prefix(120)).replacingOccurrences(of: "\n", with: " "),
                 subtitle: record.createdAt.formatted(date: .abbreviated, time: .shortened), keywords: text,
-                symbol: "photo", preview: screenshots.thumbnail(for: record), actions: actions)
+                symbol: "photo", loadPreview: { [weak self] in self?.screenshotThumbnail(record) }, actions: actions)
         }
+    }
+
+    private func screenshotThumbnail(_ record: ScreenshotHistoryRecord) -> NSImage? {
+        guard canSearchScreenshots, screenshots.records.contains(where: { $0.id == record.id }) else { return nil }
+        if let image = screenshotThumbnails[record.id] { return image }
+        let image = screenshots.thumbnail(for: record)
+        screenshotThumbnails[record.id] = image
+        return image
     }
 
     private func browserEntry(_ record: LauncherBrowserRecord) -> LauncherResult {

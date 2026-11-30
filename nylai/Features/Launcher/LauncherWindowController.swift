@@ -177,7 +177,7 @@ private struct LauncherPanelView: View {
                 if model.showingActions, let selected = model.selected {
                     Divider()
                     actionsPane(selected).frame(width: 230)
-                } else if let result = model.selected, let preview = result.preview {
+                } else if let result = model.selected, let preview = result.loadPreview?() {
                     Divider()
                     VStack(alignment: .leading, spacing: 8) {
                         Image(nsImage: preview).resizable().scaledToFit().frame(maxHeight: 180)
@@ -264,7 +264,7 @@ private struct LauncherPanelView: View {
             Group {
                 if let icon = result.icon {
                     Image(nsImage: icon).resizable().scaledToFit()
-                } else if let preview = result.preview {
+                } else if let preview = result.loadPreview?() {
                     Image(nsImage: preview).resizable().scaledToFit()
                 } else {
                     Image(systemName: result.symbol ?? result.scope.symbol).font(.system(size: 18)).foregroundStyle(.secondary)

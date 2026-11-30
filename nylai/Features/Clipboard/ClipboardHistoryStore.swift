@@ -69,7 +69,7 @@ final class ClipboardHistoryStore {
     }
 
     func loadGroups() throws -> ClipboardGroupsStore {
-        let groups = try self.groups ?? ClipboardGroupsStore(fileURL: directoryURL.appendingPathComponent("groups.json"))
+        let groups = try readGroups()
         self.groups = groups
         guard index.migratedGroupPins != true else { return groups }
         let legacy = try SnippetStore(fileURL: directoryURL.appendingPathComponent("snippets.json"))
@@ -87,6 +87,11 @@ final class ClipboardHistoryStore {
         updated.migratedGroupPins = true
         try commit(updated)
         return groups
+    }
+
+    private func readGroups() throws -> ClipboardGroupsStore {
+        if let groups { return groups }
+        return try ClipboardGroupsStore(fileURL: directoryURL.appendingPathComponent("groups.json"))
     }
 
     @discardableResult
@@ -226,7 +231,7 @@ final class ClipboardHistoryStore {
     }
 
     func clearOrdinary() throws {
-        let members = groups?.memberIDs ?? []
+        let members = try readGroups().memberIDs
         let ids = index.records.lazy.filter { !$0.isPinned && !members.contains($0.id) }.map(\.id)
         try delete(ids: Set(ids))
     }
@@ -244,11 +249,7 @@ final class ClipboardHistoryStore {
         guard let url = managedFileURL(for: record.fileName) else { return nil }
         switch record.kind {
         case .text:
-            guard let data = try? Data(contentsOf: url),
-                  data.count <= ClipboardLimits.maximumTextBytes else {
-                return nil
-            }
-            return String(data: data, encoding: .utf8).map(ClipboardContent.text)
+            return Self.readText(at: url).map(ClipboardContent.text)
         case .image:
             guard let data = try? Data(contentsOf: url),
                   let image = ClipboardContentIdentifier.decodedImage(from: data) else {
@@ -269,6 +270,17 @@ final class ClipboardHistoryStore {
     func text(for record: ClipboardRecord) -> String? {
         guard case .text(let value) = content(for: record) else { return nil }
         return value
+    }
+
+    func textFileURL(for record: ClipboardRecord) -> URL? {
+        guard record.kind == .text else { return nil }
+        return managedFileURL(for: record.fileName)
+    }
+
+    nonisolated static func readText(at url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              data.count <= ClipboardLimits.maximumTextBytes else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     private func updateDuplicate(
@@ -295,7 +307,12 @@ final class ClipboardHistoryStore {
         now: Date
     ) throws {
         var updated = candidate
-        let members = groups?.memberIDs ?? []
+        // A failed read leaves the entire candidate intact so ordinary history
+        // operations cannot evict records whose group membership is unknown.
+        guard let members = try? readGroups().memberIDs else {
+            try commit(candidate)
+            return
+        }
         let protected = updated.records.filter { $0.isPinned || members.contains($0.id) }
         var ordinary = updated.records
             .filter { !$0.isPinned && !members.contains($0.id) }

@@ -171,6 +171,47 @@ final class ClipboardTests: XCTestCase {
         XCTAssertEqual(reopened.pinnedRecords.map(\.id), [newer.id])
     }
 
+    func testUnreadableGroupsPreventAutomaticEvictionAndOrdinaryClear() throws {
+        let fixture = try ClipboardFixture()
+        defer { fixture.remove() }
+        let store = try XCTUnwrap(fixture.store)
+        let old = try XCTUnwrap(addText("keep this record", fixture: fixture, store: store))
+        try Data("invalid groups".utf8).write(to: fixture.directory.appendingPathComponent("groups.json"))
+        let reopened = try fixture.makeStore()
+        XCTAssertThrowsError(try reopened.loadGroups())
+        fixture.now += 86_400 * 365
+        var settings = reopened.settings
+        settings.retentionEnabled = true
+        try reopened.updateSettings(settings)
+        try reopened.applyCleanupNow()
+        _ = try XCTUnwrap(addText("new record", fixture: fixture, store: reopened))
+        XCTAssertThrowsError(try reopened.clearOrdinary())
+        XCTAssertEqual(reopened.text(for: old), "keep this record")
+        XCTAssertEqual(reopened.allRecords.count, 2)
+    }
+
+    func testLauncherLoadsClipboardResultsAfterPreparation() async throws {
+        let fixture = try ClipboardFixture()
+        defer { fixture.remove() }
+        let store = try XCTUnwrap(fixture.store)
+        _ = try XCTUnwrap(addText("异步剪贴板", fixture: fixture, store: store))
+        var storeRequests = 0
+        let sources = LauncherSources(preferences: LauncherPreferences(directory: fixture.directory),
+            isEnabled: { $0 == .clipboard }, isActionAvailable: { _ in true }, perform: { _ in },
+            clipboard: { storeRequests += 1; return store }, board: { nil },
+            screenshots: ScreenshotHistoryStore(directory: fixture.directory.appendingPathComponent("Screenshots")),
+            screenshotHistoryAvailable: { false }, pinImage: { _ in })
+        let query = LauncherQuery("", scope: .clipboard)
+        sources.prepare(target: nil)
+        XCTAssertEqual(storeRequests, 0)
+        XCTAssertTrue(sources.local(query).isEmpty)
+        await sources.enrich()
+        XCTAssertEqual(storeRequests, 1)
+        XCTAssertEqual(sources.local(query).map(\.title), ["异步剪贴板"])
+        sources.release()
+        XCTAssertTrue(sources.local(query).isEmpty)
+    }
+
     func testLegacyGroupPinsMigrateToFirstGroupAndSurviveCleanup() throws {
         struct LegacyArchive: Encodable {
             let version = 1

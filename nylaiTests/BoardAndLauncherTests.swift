@@ -92,6 +92,9 @@ final class BoardAndLauncherTests: XCTestCase {
         defer { clipboard.releaseGlobally() }
         fixture.session.copy(clipboard)
         XCTAssertEqual(clipboard.string(forType: .string), "Alpha")
+        try fixture.key(.keyDown, code: 51)
+        try fixture.key(.keyDown, code: 117)
+        XCTAssertEqual(fixture.store.active.items.first?.text, "# Alpha Beta")
         try fixture.key(.keyDown, code: 124)
         XCTAssertEqual(fixture.store.active.items.first?.frame, item.frame)
 
@@ -103,6 +106,51 @@ final class BoardAndLauncherTests: XCTestCase {
         fixture.canvas.mouseDown(with: try fixture.mouse(.leftMouseDown, at: movedBodyPoint, clicks: 2))
         XCTAssertEqual(fixture.session.editingID, id)
         XCTAssertEqual(fixture.session.noteDraft, "# Alpha Beta")
+    }
+
+    @MainActor
+    func testInlineNoteReturnContinuesListsAndExitsEmptyItems() {
+        let editor = BoardInlineTextView(frame: .zero)
+        let examples = [
+            ("- First", "- First\n- "),
+            ("  * Nested", "  * Nested\n  * "),
+            ("9. Ninth", "9. Ninth\n10. "),
+            ("- [x] Done", "- [x] Done\n- [ ] "),
+            ("- First\n- ", "- First\n"),
+            ("```\n- code", "```\n- code\n"),
+            ("Plain text", "Plain text\n")
+        ]
+        for (input, expected) in examples {
+            editor.string = input
+            editor.setSelectedRange(NSRange(location: (input as NSString).length, length: 0))
+            editor.insertNewline(nil)
+            XCTAssertEqual(editor.string, expected)
+        }
+    }
+
+    @MainActor
+    func testReadOnlyNoteScrollKeepsCanvasStillAndTogglesVisibleTodo() throws {
+        let fixture = BoardCanvasFixture()
+        defer { fixture.close() }
+        let text = Array(repeating: "A regular paragraph", count: 20).joined(separator: "\n") + "\n- [ ] Last task"
+        _ = fixture.store.addText(text, boardID: fixture.store.active.id, at: CGPoint(x: -120, y: -80))
+        let item = try XCTUnwrap(fixture.store.active.items.first)
+        let viewport = fixture.canvas.viewport
+        let frame = viewport.rect(item.frame, in: fixture.canvas.bounds.size)
+        let body = BoardRenderer.noteBodyRect(frame)
+        let layout = BoardNoteTextLayout(item: item, frame: frame, scale: 1, scrollOffset: 10_000)
+        let bottomThumb = try XCTUnwrap(layout.scrollThumb)
+        let checkbox = try XCTUnwrap((Int(body.minY)..<Int(body.maxY)).lazy
+            .map { CGPoint(x: body.minX + 3, y: CGFloat($0)) }
+            .first { layout.todoLine(at: $0) == 20 })
+        XCTAssertTrue(fixture.canvas.scrollNote(at: checkbox, by: 10_000))
+        let thumbPoint = CGPoint(x: bottomThumb.frame.midX, y: bottomThumb.frame.midY)
+        try fixture.drag(from: thumbPoint, to: CGPoint(x: thumbPoint.x, y: thumbPoint.y - bottomThumb.travel))
+        let topThumbPoint = CGPoint(x: thumbPoint.x, y: thumbPoint.y - bottomThumb.travel)
+        try fixture.drag(from: topThumbPoint, to: thumbPoint)
+        XCTAssertEqual(fixture.canvas.viewport.center, viewport.center)
+        fixture.canvas.mouseDown(with: try fixture.mouse(.leftMouseDown, at: checkbox))
+        XCTAssertTrue(fixture.store.active.items.first?.text.hasSuffix("- [x] Last task") == true)
     }
 
     @MainActor
@@ -238,11 +286,58 @@ final class BoardAndLauncherTests: XCTestCase {
         let url = directory.appendingPathComponent("index.json")
         let damaged = Data("invalid".utf8)
         try damaged.write(to: url)
+        let images = directory.appendingPathComponent("Images")
+        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        let unknownAsset = images.appendingPathComponent("\(UUID().uuidString).png")
+        try damaged.write(to: unknownAsset)
         let store = BoardStore(directory: directory)
         XCTAssertNotNil(store.loadError)
         store.create("new")
         store.flush()
         XCTAssertEqual(try Data(contentsOf: url), damaged)
+        XCTAssertEqual(try Data(contentsOf: unknownAsset), damaged)
+    }
+
+    @MainActor
+    func testBoardReclaimsImageOnlyAfterLeavingUndoAndRedoHistory() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = BoardStore(directory: directory)
+        let boardID = store.active.id
+        let images = directory.appendingPathComponent("Images")
+        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        let asset = UUID()
+        let imageFile = images.appendingPathComponent("\(asset.uuidString).png")
+        try Data("image asset".utf8).write(to: imageFile)
+        let item = BoardItem(kind: .image, frame: CGRect(x: 0, y: 0, width: 50, height: 50), asset: asset)
+        store.editBoard(boardID) { $0.items.append(item) }
+        store.undo()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: imageFile.path))
+        store.redo()
+        store.editBoard(boardID) { $0.items.removeAll() }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: imageFile.path))
+        store.undo()
+        XCTAssertEqual(store.active.items.first?.asset, asset)
+        store.redo()
+        for index in 0..<50 {
+            store.editBoard(boardID) { $0.title = "Canvas \(index)" }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: imageFile.path))
+
+        store.editBoard(boardID) { $0.items.append(item) }
+        try Data("image asset".utf8).write(to: imageFile)
+        store.undo()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: imageFile.path))
+        store.editBoard(boardID) { $0.title = "New history branch" }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: imageFile.path))
+
+        try Data("orphan".utf8).write(to: imageFile)
+        let unrelated = images.appendingPathComponent("reference.png")
+        try Data("unrelated".utf8).write(to: unrelated)
+        let reopened = BoardStore(directory: directory)
+        XCTAssertNil(reopened.loadError)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: imageFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
     }
 
     func testLauncherQueriesAndRanking() throws {

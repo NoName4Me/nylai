@@ -330,6 +330,10 @@ struct BoardWorkspace: View {
                 boardHelp
                     .interactiveDismissDisabled(helpPinned)
             }
+            toolbarButton(session.floating ? "pin.fill" : "pin",
+                          help: session.floating ? "取消置顶画布" : "置顶画布",
+                          selected: session.floating, action: float)
+                .accessibilityLabel(session.floating ? "取消置顶画布" : "置顶画布")
         }
         .buttonStyle(.plain)
         .background { toolbarBackground }
@@ -364,7 +368,6 @@ struct BoardWorkspace: View {
                         }.disabled(session.selected.count != 1 || session.selected.first?.kind != .note)
                         Button("删除", role: .destructive) { session.delete() }.disabled(session.selection.isEmpty)
                         Divider()
-                        Button("置顶画布", action: float)
                         Button("导出 PNG") { session.export() }
                         Toggle("自动吸附", isOn: $session.snap)
                     } label: {
@@ -484,6 +487,8 @@ struct BoardWorkspace: View {
                         ("新建便签", "双击画布空白处"),
                         ("编辑便签", "双击便签"),
                         ("选择便签文字", "在便签正文拖动"),
+                        ("滚动便签", "在便签正文上滚动"),
+                        ("续写列表", "编辑时在列表项末尾按回车"),
                         ("移动便签", "拖动便签顶部栏"),
                         ("折叠或展开", "点击便签右上角箭头"),
                         ("勾选待办", "点击待办项前的方框")
@@ -497,6 +502,7 @@ struct BoardWorkspace: View {
                         ("删除对象", "选中后按 Delete")
                     ])
                     helpSection("画布操作", rows: [
+                        ("置顶画布", "点击画布右上角的图钉"),
                         ("平移", "按住空格并拖动"),
                         ("缩放", "⌘ + 滚动或捏合"),
                         ("100% 并居中", "⌘0"),
